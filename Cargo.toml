@@ -1,13 +1,4 @@
 [package]
-name = "selfmod"
+name = "selfmodb"
 version = "0.1.0"
 edition = "2024"
-default-run = "selfmod"
-
-[[bin]]
-name = "value"
-path = "src/selfmod_value.rs"
-
-[[bin]]
-name = "selfmod"
-path = "src/main.rs"

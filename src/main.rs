@@ -1,4 +1,3 @@
-#![feature(ascii_char)]
 #![allow(unused)]
 
 use std::error::Error;
@@ -12,8 +11,11 @@ const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 
-const SQLITE_DESERIALIZE_FREEONCLOSE: u32 = 1;
-const SQLITE_DESERIALIZE_RESIZEABLE: u32 = 2;
+const SQLITE_DESERIALIZE_FLAG_FREEONCLOSE: u32 = 1;
+const SQLITE_DESERIALIZE_FLAG_RESIZEABLE: u32 = 2;
+
+const BLOB_MAGIC: &[u8; 11] = b"SQLITEBLOB\0";
+const BLOB_FOOTER_SIZE: usize = 8 + BLOB_MAGIC.len();
 
 fn to_sqlite_err(code: i32) -> String {
     match code & 0xff {
@@ -65,24 +67,6 @@ unsafe extern "C" {
     ) -> c_int;
 
     fn sqlite3_close(db: *mut sqlite3_handle) -> c_int;
-    fn sqlite3_malloc64(size: u64) -> *mut c_void;
-    fn sqlite3_free(ptr: *mut c_void);
-    fn sqlite3_exec(
-        arg1: *mut sqlite3_handle, /* An open database */
-        sql: *const c_char,        /* SQL to be evaluated */
-        callback: Option<
-            unsafe extern "C" fn(
-                /* Callback function */
-                arg1: *mut c_void,
-                arg2: c_int,
-                arg3: *mut *mut c_char,
-                arg4: *mut *mut c_char,
-            ) -> c_int,
-        >,
-        arg2: *mut c_void,        /* 1st argument to callback */
-        errmsg: *mut *mut c_char, /* Error msg written here */
-    ) -> c_int;
-
     fn sqlite3_prepare_v2(
         db: *mut sqlite3_handle,                  /* Database handle */
         sql: *const c_char,                       /* SQL statement, UTF-8 encoded */
@@ -133,6 +117,8 @@ unsafe extern "C" {
         content_bufffer_len: u64, /* Total size of content buffer */
         flags: u32,               /* Zero or more SQLITE_SERIALIZE_* flags */
     ) -> c_int;
+    fn sqlite3_malloc64(size: u64) -> *mut c_void;
+    fn sqlite3_free(ptr: *mut c_void);
 }
 
 struct Statement {
@@ -149,6 +135,13 @@ impl Statement {
             code => Err(format!("sqlite3_step failed with code {}", to_sqlite_err(code)).into()),
         }
     }
+    fn bind_all(&self, binds: Vec<Bind>) -> Result<(), Box<dyn Error>> {
+        for (i, bind) in binds.iter().enumerate() {
+            bind.apply(self, i)?;
+            // println!("Bound: {bind:?}")
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Statement {
@@ -158,170 +151,6 @@ impl Drop for Statement {
                 sqlite3_finalize(self.handle);
             }
         }
-    }
-}
-struct Connection {
-    handle: *mut sqlite3_handle,
-}
-
-impl Connection {
-    fn open(path: &str) -> Result<Self, Box<dyn Error>> {
-        let c_string = CString::from_str(path)?;
-        let mut handle: *mut sqlite3_handle = null_mut();
-
-        let status = unsafe { sqlite3_open(c_string.as_ptr(), &mut handle) };
-
-        match status {
-            SQLITE_OK => Ok(Self { handle }),
-            code => Err(format!("Opening db at {path} failed with code {code}").into()),
-        }
-    }
-
-    // fn execute_raw(&self, sql: &str) -> Result<(), Box<dyn Error>> {
-    //     let sql = CString::new(sql)?;
-
-    //     let status =
-    //         unsafe { sqlite3_exec(self.handle, sql.as_ptr(), None, null_mut(), null_mut()) };
-
-    //     match status {
-    //         SQLITE_OK => Ok(()),
-    //         code => Err(format!("sqlite3_exec failed with code {code}").into()),
-    //     }
-    // }
-
-    fn prepare(&self, sql: &str) -> Result<Statement, Box<dyn Error>> {
-        let sql = CString::new(sql)?;
-        let mut statement_handle: *mut sqlite3_stmt = null_mut();
-
-        let status = unsafe {
-            sqlite3_prepare_v2(
-                self.handle,
-                sql.as_ptr(),
-                -1,
-                &mut statement_handle,
-                null_mut(),
-            )
-        };
-
-        match status {
-            SQLITE_OK => Ok(Statement {
-                handle: statement_handle,
-            }),
-            code => Err(format!(
-                "sqlite3_prepare_v2 failed with code {}",
-                to_sqlite_err(code)
-            )
-            .into()),
-        }
-    }
-
-    fn execute(&self, sql: &str) -> Result<(), Box<dyn Error>> {
-        let mut statement = self.prepare(sql)?;
-        // println!("Executing query: {sql}");
-
-        match statement.step()? {
-            false => Ok(()),
-            true => Err("execute unexpectedly returned a row".into()),
-        }
-    }
-
-    fn insert(&self, sql: &str, binds: Vec<Bind>) -> Result<(), Box<dyn Error>> {
-        let mut statement = self.prepare(sql)?;
-
-        for (i, bind) in binds.iter().enumerate() {
-            bind.apply(&statement, i)?;
-        }
-        // println!("Executing query: {sql}");
-
-        match statement.step()? {
-            false => Ok(()),
-            true => Err("execute unexpectedly returned a row".into()),
-        }
-    }
-
-    fn querry(
-        &self,
-        sql: &str,
-        binds: Vec<Bind>,
-        return_typ: Vec<ColumnTyp>,
-    ) -> Result<SqlResult, Box<dyn Error>> {
-        let mut statement = self.prepare(sql)?;
-
-        for (i, bind) in binds.iter().enumerate() {
-            bind.apply(&statement, i)?;
-        }
-        // println!("Executing query: {sql}");
-
-        let res_col_count = return_typ.len();
-        let mut res = vec![vec![]; res_col_count];
-
-        while statement.step()? {
-            for (i, typ) in return_typ.iter().enumerate() {
-                let value = typ.get_from_statement(&statement, i)?;
-
-                res.get_mut(i).expect("invariant").push(value);
-            }
-        }
-
-        Ok(SqlResult { inner: res })
-    }
-    fn serialize(&self) -> Result<&[u8], Box<dyn Error>> {
-        let serialized_db_size = &mut 0;
-        let flags = 0;
-
-        let bytes: &[u8] = unsafe {
-            let serialized_db_ptr =
-                sqlite3_serialize(self.handle, null(), serialized_db_size, flags);
-
-            let bytes =
-                slice::from_raw_parts(serialized_db_ptr.cast(), (*serialized_db_size) as usize);
-
-            sqlite3_free(serialized_db_ptr.cast_mut().cast());
-            bytes
-        };
-
-        println!("Serialized db into {} bytes", bytes.len());
-        Ok(bytes)
-    }
-
-    fn deserialize(content: &[u8]) -> Result<Connection, Box<dyn Error>> {
-        let serialized_db_size = &mut 0;
-        let content_len = content.len() as u64;
-        let flags = SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE;
-
-        let buffer = unsafe { sqlite3_malloc64(content_len) }.cast::<u8>();
-
-        unsafe {
-            std::ptr::copy_nonoverlapping(content.as_ptr(), buffer, content.len());
-        }
-
-        let conn = Connection::open(":memory:")?;
-        let status = unsafe {
-            sqlite3_deserialize(conn.handle, null(), buffer, content_len, content_len, flags)
-        };
-        println!("Deserialized db");
-
-        match status {
-            SQLITE_OK => Ok(conn),
-            code => {
-                Err(format!("Deserializing db failed with code {}", to_sqlite_err(code)).into())
-            }
-        }
-    }
-
-    fn export_db(&self, path: PathBuf) -> Result<(), Box<dyn Error>> {
-        let bytes = self.serialize()?;
-
-        println!("Exported db to {path:?}");
-        fs::write(path, bytes)?;
-        Ok(())
-    }
-
-    fn import_db(path: PathBuf) -> Result<Connection, Box<dyn Error>> {
-        let bytes = fs::read(path)?;
-
-        let conn = Connection::deserialize(&bytes)?;
-        Ok(conn)
     }
 }
 
@@ -475,6 +304,154 @@ impl ColumnTyp {
     }
 }
 
+struct Connection {
+    handle: *mut sqlite3_handle,
+}
+
+impl Connection {
+    fn open(path: &str) -> Result<Self, Box<dyn Error>> {
+        let c_string = CString::from_str(path)?;
+        let mut handle: *mut sqlite3_handle = null_mut();
+
+        let status = unsafe { sqlite3_open(c_string.as_ptr(), &mut handle) };
+
+        match status {
+            SQLITE_OK => Ok(Self { handle }),
+            code => Err(format!("Opening db at {path} failed with code {code}").into()),
+        }
+    }
+
+    fn prepare(&self, sql: &str) -> Result<Statement, Box<dyn Error>> {
+        let sql = CString::new(sql)?;
+        let mut statement_handle: *mut sqlite3_stmt = null_mut();
+
+        let status = unsafe {
+            sqlite3_prepare_v2(
+                self.handle,
+                sql.as_ptr(),
+                -1,
+                &mut statement_handle,
+                null_mut(),
+            )
+        };
+
+        match status {
+            SQLITE_OK => Ok(Statement {
+                handle: statement_handle,
+            }),
+            code => Err(format!(
+                "sqlite3_prepare_v2 failed with code {}",
+                to_sqlite_err(code)
+            )
+            .into()),
+        }
+    }
+
+    fn execute(&self, sql: &str) -> Result<(), Box<dyn Error>> {
+        let mut statement = self.prepare(sql)?;
+        // println!("Executing query: {sql}");
+
+        match statement.step()? {
+            false => Ok(()),
+            true => Err("execute unexpectedly returned a row".into()),
+        }
+    }
+
+    fn insert(&self, sql: &str, binds: Vec<Bind>) -> Result<(), Box<dyn Error>> {
+        let mut statement = self.prepare(sql)?;
+        statement.bind_all(binds)?;
+
+        // println!("Executing query: {sql}");
+
+        match statement.step()? {
+            false => Ok(()),
+            true => Err("execute unexpectedly returned a row".into()),
+        }
+    }
+
+    fn querry(
+        &self,
+        sql: &str,
+        binds: Vec<Bind>,
+        return_typ: Vec<ColumnTyp>,
+    ) -> Result<SqlResult, Box<dyn Error>> {
+        let mut statement = self.prepare(sql)?;
+
+        statement.bind_all(binds)?;
+        // println!("Executing query: {sql}");
+
+        let mut res = vec![vec![]; return_typ.len()];
+
+        while statement.step()? {
+            for (i, typ) in return_typ.iter().enumerate() {
+                let value = typ.get_from_statement(&statement, i)?;
+
+                res.get_mut(i).expect("invariant").push(value);
+            }
+        }
+
+        Ok(SqlResult { inner: res })
+    }
+    fn serialize(&self) -> Result<&[u8], Box<dyn Error>> {
+        let serialized_db_size = &mut 0;
+        let flags = 0;
+
+        let bytes: &[u8] = unsafe {
+            let serialized_db_ptr =
+                sqlite3_serialize(self.handle, null(), serialized_db_size, flags);
+
+            let bytes =
+                slice::from_raw_parts(serialized_db_ptr.cast(), (*serialized_db_size) as usize);
+
+            sqlite3_free(serialized_db_ptr.cast_mut().cast());
+            bytes
+        };
+
+        Ok(bytes)
+    }
+
+    fn deserialize(content: &[u8]) -> Result<Connection, Box<dyn Error>> {
+        let content_len = content.len() as u64;
+
+        let buffer = unsafe { sqlite3_malloc64(content_len) }.cast::<u8>();
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(content.as_ptr(), buffer, content.len());
+        }
+
+        let conn = Connection::open(":memory:")?; // Temp empty db in memory
+        let flags = SQLITE_DESERIALIZE_FLAG_FREEONCLOSE | SQLITE_DESERIALIZE_FLAG_RESIZEABLE;
+
+        let status = unsafe {
+            sqlite3_deserialize(conn.handle, null(), buffer, content_len, content_len, flags)
+        };
+        // println!("Deserialized db");
+
+        match status {
+            SQLITE_OK => Ok(conn),
+            code => {
+                Err(format!("Deserializing db failed with code {}", to_sqlite_err(code)).into())
+            }
+        }
+    }
+
+    fn export_db(&self, path: PathBuf) -> Result<(), Box<dyn Error>> {
+        let bytes = self.serialize()?;
+
+        println!("Exported db to {path:?}");
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    fn import_db(path: PathBuf) -> Result<Connection, Box<dyn Error>> {
+        let bytes = fs::read(&path)?;
+
+        let conn = Connection::deserialize(&bytes)?;
+        println!("Imported db from {path:?}");
+        Ok(conn)
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -487,82 +464,88 @@ impl Drop for Connection {
     }
 }
 
-const BLOB_MAGIC: &[u8; 8] = b"ELFBLOB\0";
-const BLOB_FOOTER_SIZE: usize = 8 + BLOB_MAGIC.len();
+struct Blob {}
 
-pub fn read_blob(bytes: &[u8]) -> Result<Option<&[u8]>, Box<dyn Error>> {
-    if bytes.len() < BLOB_FOOTER_SIZE {
-        return Ok(None);
+impl Blob {
+    fn read_blob(bytes: &[u8]) -> Result<Option<&[u8]>, Box<dyn Error>> {
+        if bytes.len() < BLOB_FOOTER_SIZE {
+            return Ok(None);
+        }
+
+        let magic_offset = bytes.len() - BLOB_MAGIC.len();
+
+        if &bytes[magic_offset..] != BLOB_MAGIC {
+            return Ok(None);
+        }
+
+        let length_offset = magic_offset - 8;
+
+        let blob_len = u64::from_le_bytes(bytes[length_offset..magic_offset].try_into()?) as usize;
+
+        let blob_offset = length_offset - blob_len;
+
+        Ok(Some(&bytes[blob_offset..length_offset]))
     }
 
-    let magic_offset = bytes.len() - BLOB_MAGIC.len();
+    fn write_blob(bytes: &mut Vec<u8>, blob: &[u8]) -> Result<(), Box<dyn Error>> {
+        // Replace the existing blob rather than appending another blob each time.
+        Blob::remove_blob(bytes)?;
 
-    if &bytes[magic_offset..] != BLOB_MAGIC {
-        return Ok(None);
+        bytes.extend_from_slice(blob);
+        bytes.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(BLOB_MAGIC);
+
+        Ok(())
     }
 
-    let length_offset = magic_offset - 8;
+    fn remove_blob(bytes: &mut Vec<u8>) -> Result<(), Box<dyn Error>> {
+        if bytes.len() < BLOB_FOOTER_SIZE {
+            // Binary to small
+            return Ok(());
+        }
 
-    let blob_len = u64::from_le_bytes(bytes[length_offset..magic_offset].try_into()?) as usize;
+        let magic_offset = bytes.len() - BLOB_MAGIC.len();
 
-    let blob_offset = length_offset - blob_len;
+        if &bytes[magic_offset..] != BLOB_MAGIC {
+            return Ok(());
+        }
 
-    Ok(Some(&bytes[blob_offset..length_offset]))
-}
+        let length_offset = magic_offset - 8;
 
-fn remove_blob(bytes: &mut Vec<u8>) -> Result<(), Box<dyn Error>> {
-    if bytes.len() < BLOB_FOOTER_SIZE {
-        // Binary to small
-        return Ok(());
+        let blob_len = u64::from_le_bytes(bytes[length_offset..magic_offset].try_into()?) as usize;
+
+        let blob_offset = length_offset - blob_len;
+
+        bytes.truncate(blob_offset);
+
+        Ok(())
     }
 
-    let magic_offset = bytes.len() - BLOB_MAGIC.len();
+    fn self_modify(path: &PathBuf, bytes: &mut Vec<u8>, conn: &Connection) -> Result<(), Box<dyn Error>> {
+        let serialized = conn.serialize()?;
 
-    if &bytes[magic_offset..] != BLOB_MAGIC {
-        return Ok(());
+        Blob::write_blob(bytes, serialized)?;
+  
+        let tmp = path.with_extension("tmp");
+
+        fs::write(&tmp, bytes)?;
+
+        let perms = fs::metadata(path)?.permissions();
+        fs::set_permissions(&tmp, perms)?;
+
+        // renames the executable, doesnt affect the currently running process
+        fs::rename(&tmp, path)?;
+        println!("Serialized db into {} bytes and replaced old binary {:?}", serialized.len(), path);
+
+        Ok(())
     }
-
-    let length_offset = magic_offset - 8;
-
-    let blob_len = u64::from_le_bytes(bytes[length_offset..magic_offset].try_into()?) as usize;
-
-    let blob_offset = length_offset - blob_len;
-
-    bytes.truncate(blob_offset);
-
-    Ok(())
-}
-
-fn write_blob(bytes: &mut Vec<u8>, blob: &[u8]) -> Result<(), Box<dyn Error>> {
-    // Replace the existing blob rather than appending another blob each time.
-    remove_blob(bytes)?;
-
-    bytes.extend_from_slice(blob);
-    bytes.extend_from_slice(&(blob.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(BLOB_MAGIC);
-
-    Ok(())
-}
-
-fn self_mod(path: &PathBuf, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
-    let tmp = path.with_extension("tmp");
-
-    fs::write(&tmp, bytes)?;
-
-    let perms = fs::metadata(path)?.permissions();
-    fs::set_permissions(&tmp, perms)?;
-
-    // renames the executable, doesnt affect the currently running process
-    fs::rename(&tmp, path)?;
-    println!("Replaced old binary");
-    Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let current_executable_path = env::current_exe()?;
 
     let mut executable_bytes = fs::read(&current_executable_path)?;
 
-    let conn = match read_blob(&executable_bytes)? {
+    let conn = match Blob::read_blob(&executable_bytes)? {
         Some(blob) => {
             let conn = Connection::deserialize(blob)?;
             println!(
@@ -574,10 +557,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => {
             if let Some(prev_bin_path) = &PREV_BIN_PATH
                 && let Ok(prev_bin) = fs::read(prev_bin_path)
-                && let Ok(Some(blob)) = read_blob(&prev_bin)
+                && let Ok(Some(blob)) = Blob::read_blob(&prev_bin)
+                && let Some(prev_bin_type) = &PREV_BIN_TYPE
             {
                 println!(
-                    "Blob of length {} found in previous binary and serialized into db",
+                    "Blob of length {} found in previous {prev_bin_type} binary and serialized into db",
                     blob.len()
                 );
 
@@ -608,7 +592,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let counter_col = res.get_int_column(0).unwrap();
     let counter = *counter_col.first().unwrap();
 
-    println!("Count {counter:?}");
+    println!("Counter: {counter:?}");
 
     conn.insert(
         "
@@ -619,11 +603,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // println!("Inserted new values");
 
-    let serialized = conn.serialize()?;
 
-    write_blob(&mut executable_bytes, serialized)?;
-
-    self_mod(&current_executable_path, &executable_bytes)?;
+    Blob::self_modify(&current_executable_path, &mut executable_bytes, &conn)?;
 
     Ok(())
 }

@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "selfmod"
+name = "selfmodb"
 version = "0.1.0"

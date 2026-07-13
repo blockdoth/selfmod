@@ -32,24 +32,10 @@
               rust-analyzer-unwrapped
               toolchain
               sqlite
-              pkg-config
-              libclang
             ];
             RUST_SRC_PATH = "${toolchain}/lib/rustlib/src/rust/library";
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
           };
-
-          packages.default =
-            pkgs:
-            pkgs.rustPlatform.buildRustPackage {
-              pname = "selfmod";
-              version = "0.1.0";
-              src = ./.;
-              cargoLock.lockFile = ./Cargo.lock;
-              cargoToml = ./Cargo.toml;
-              release = true;
-              nativeBuildInputs = [ toolchain ];
-            };
         };
     };
 }
