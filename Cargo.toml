@@ -2,12 +2,12 @@
 name = "selfmod"
 version = "0.1.0"
 edition = "2024"
-
+default-run = "selfmod"
 
 [[bin]]
 name = "value"
 path = "src/selfmod_value.rs"
 
 [[bin]]
-name = "sqlite"
-path = "src/sqlite.rs"
+name = "selfmod"
+path = "src/main.rs"
