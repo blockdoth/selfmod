@@ -31,8 +31,12 @@
             packages = with pkgs; [
               rust-analyzer-unwrapped
               toolchain
+              sqlite
+              pkg-config
+              libclang
             ];
             RUST_SRC_PATH = "${toolchain}/lib/rustlib/src/rust/library";
+            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
           };
 
           packages.default =

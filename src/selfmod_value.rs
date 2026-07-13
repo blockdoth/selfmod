@@ -100,20 +100,20 @@ fn get_elf64_section<'a>(
 }
 
 fn modify_binary(exe: &PathBuf, tmp: &PathBuf, run_count: u32) -> Result<(), Box<dyn Error>> {
-    let mut program_bytes = fs::read(&exe)?;
+    let mut program_bytes = fs::read(exe)?;
 
     let target_section = get_elf64_section(&mut program_bytes, "count")?;
 
     let new_data = &(run_count + 1).to_ne_bytes();
     target_section.copy_from_slice(new_data);
 
-    fs::write(&tmp, program_bytes)?;
+    fs::write(tmp, program_bytes)?;
 
-    let permissions = fs::metadata(&exe)?.permissions();
-    fs::set_permissions(&tmp, permissions)?;
+    let permissions = fs::metadata(exe)?.permissions();
+    fs::set_permissions(tmp, permissions)?;
 
     // renamest the executable, doesnt affect the currently running process
-    fs::rename(&tmp, exe)?;
+    fs::rename(tmp, exe)?;
 
     Ok(())
 }
