@@ -521,10 +521,12 @@ impl Blob {
         Ok(())
     }
 
-    fn self_modify(path: &PathBuf, bytes: &mut Vec<u8>, conn: &Connection) -> Result<(), Box<dyn Error>> {
+    fn self_modify(path: &PathBuf, conn: &Connection) -> Result<(), Box<dyn Error>> {
         let serialized = conn.serialize()?;
 
-        Blob::write_blob(bytes, serialized)?;
+        let mut bytes =  fs::read("/proc/self/exe")?;
+        
+        Blob::write_blob(&mut bytes, serialized)?;
   
         let tmp = path.with_extension("tmp");
 
@@ -604,7 +606,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // println!("Inserted new values");
 
 
-    Blob::self_modify(&current_executable_path, &mut executable_bytes, &conn)?;
+    Blob::self_modify(&current_executable_path, &conn)?;
 
     Ok(())
 }
